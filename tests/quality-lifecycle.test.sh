@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Behavioral regressions with disposable local Git and explicit boundary/API fakes.
 # These tests do NOT prove sudo/kernel/container isolation; run agent-launch.container.sh too.
-# shellcheck disable=SC2034,SC2317,SC2218
+# shellcheck disable=SC2030,SC2031,SC2034,SC2317,SC2218
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP=$(mktemp -d)
@@ -238,7 +238,7 @@ run_agent_command() {
     policy) echo 'missing real image evidence'; return 78 ;;
     timeout) return 124 ;;
     mutate) git commit --allow-empty -qm unexpected; return 0 ;;
-    *) return 0 ;;
+    *) bash -c "$1" ;;
   esac
 }
 LOOP_VERIFY='fixture test'
@@ -258,6 +258,47 @@ MODE=mutate
 run_rc run_verify_gate
 [[ "$RC" == 4 ]] || fail 'head change accepted as verify success'
 ok 'infra, policy, timeout and head mutation never become code failures'
+# This benign child checks its own parent. The fake launcher above tests
+# evidence flow, not whether the real container or CLI grants OS access.
+(
+  command git checkout -q --detach "$BASE"
+  TASK_BASE_SHA="$BASE" TASK_START_HEAD="$BASE"
+  # shellcheck disable=SC2016 # The child evaluates its own PID and PPID.
+  LOOP_VERIFY='bash -c '\''test "$(ps -o ppid= -p "$$" | tr -d " ")" = "$PPID"'\'''
+  MODE=pass
+  reject implementer_capability_instructions
+  verify_clean_baseline || fail 'unchanged configured verifier did not pass'
+  [[ "$BASE_VERIFIED_SHA" == "$BASE" && -z "$VERIFIED_HEAD" ]] || fail 'wrong proof slots'
+  prompt=$(implementer_capability_instructions)
+  [[ "$prompt" == *"$BASE"* && "$prompt" == *'Do not repeat checks already covered'* ]] || fail 'missing prompt handoff'
+  reject candidate_verification_matches
+  command git commit --allow-empty -qm 'separate candidate'
+  candidate=$(git rev-parse HEAD)
+  MODE=code-fail
+  reject run_verify_gate
+  reject candidate_verification_matches
+  MODE=pass
+  run_verify_gate
+  candidate_verification_matches || fail 'separate exact candidate proof missing'
+  [[ "$VERIFIED_HEAD" == "$candidate" && "$BASE_VERIFIED_SHA" == "$BASE" ]] || fail 'candidate evidence replaced baseline'
+  reject verify_clean_baseline # actual checked-out HEAD is not the pinned base
+  reject implementer_capability_instructions
+  command git checkout -q --detach "$BASE"
+  MODE=code-fail
+  reject verify_clean_baseline
+  reject implementer_capability_instructions
+  reason=$(baseline_block_reason)
+  [[ "$reason" == *'worker verifier exit 1'* && "$reason" != *'test failure'* ]] || fail 'unsafe or missing baseline diagnostic'
+  MODE=pass
+  verify_clean_baseline
+  TASK_BASE_SHA="$candidate"
+  reject implementer_capability_instructions
+  begin_task
+  [[ -z "$BASE_VERIFIED_SHA" ]] || fail 'attempt inherited baseline evidence'
+  LOOP_VERIFY=off
+  [[ "$(implementer_capability_instructions)" == *'no baseline pass is claimed'* ]] || fail 'disabled verifier claimed a pass'
+)
+ok 'configured verifier evidence is attempt-local, exact-base, and never candidate evidence'
 # Source-owned redaction writes private files only; use obviously synthetic marker.
 export GH_TOKEN=synthetic-secret-for-redaction
 printf '%s\n' "$GH_TOKEN" > "$TMP/raw-log"
@@ -559,7 +600,7 @@ ok 'Actions backend handles inaccessible check rollup without skipping workflows
 # A policy refusal stays terminal and is reported as policy, not infrastructure.
 (
   # shellcheck disable=SC2329 # Invoked indirectly by the sourced worker under test.
-  run_verify_gate() { VERIFY_LOG_TAIL='fixture authorization revoked'; return 5; }
+  run_verify_gate() { VERIFY_LOG_TAIL='private command output'; VERIFY_PUBLIC_NOTE='fixture authorization revoked'; return 5; }
   # shellcheck disable=SC2329 # Invoked indirectly by the sourced worker under test.
   take_correction() { fail 'policy refusal entered a code correction'; }
   reject run_verify_with_corrections

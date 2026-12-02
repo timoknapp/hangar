@@ -151,7 +151,7 @@ CORRECTION_BLOCK=""
 # Publisher-owned cumulative critic findings (canonical JSON array) for one task.
 CRITIC_FINDINGS_LEDGER="[]"
 REVIEW_SUGGESTIONS_MD=""
-BASE_VERIFY_OK=false
+BASE_VERIFIED_SHA=""
 VERIFIED_HEAD=""
 REVIEWED_HEAD=""
 REVIEW_INPUT_HASH=""
@@ -166,6 +166,7 @@ WIP_CREATED=false
 CURRENT_MANUAL_INTAKE=false
 ISSUE_CONTRACT_HASH=""
 VERIFY_FAILURE_KIND=""
+VERIFY_PUBLIC_NOTE=""
 
 IMPLEMENTER_AGENT_ARGS=()
 COPILOT_IMPLEMENTER_POLICY_ARGS=()
@@ -863,7 +864,7 @@ begin_task() {
   TASK_DEADLINE=$(( $(date +%s) + LOOP_MAX_TASK_SECONDS ))
   CORRECTIONS_USED=0 CORRECTION_BLOCK=""
   CRITIC_FINDINGS_LEDGER="[]" REVIEW_SUGGESTIONS_MD=""
-  BASE_VERIFY_OK=false
+  BASE_VERIFIED_SHA="" VERIFY_FAILURE_KIND="" VERIFY_PUBLIC_NOTE=""
   VERIFIED_HEAD="" REVIEWED_HEAD="" REVIEW_BODY_HASH="" FINAL_PR_BODY="" TASK_MASKED_REVIEW=""
   TASK_BASE_SHA="" TASK_BRANCH="" TASK_START_HEAD=""
   REVISION_BASE_MODE="" REVISION_BASE_CONFLICTS="" REVISION_MERGE_COMMIT="" REVISION_UNPUBLISHED=""
@@ -1234,7 +1235,18 @@ $(git diff --stat "${base_ref}..HEAD" 2>/dev/null || echo unavailable)"
 }
 
 implementer_capability_instructions() {
+  if verification_disabled; then
+    printf '\nWorker baseline evidence: verifier disabled; no baseline pass is claimed.\n'
+  else
+    baseline_verified || return 1
+    printf '\n## Worker-owned verification evidence\n\n'
+    # shellcheck disable=SC2016 # Literal Markdown backticks.
+    printf 'The configured verifier passed on the unchanged pinned base `%s` in the credential-free worker context.\n' "$BASE_VERIFIED_SHA"
+    printf '%s\n' 'Do not repeat checks already covered by that verifier as a pre-edit baseline in the implementer tool sandbox. Run scoped development checks as needed. This is not a pass for your changes: the worker separately verifies the exact candidate before review or publication.'
+  fi
   read_profile_file implementer.md 2>/dev/null || true
+  # shellcheck disable=SC2016 # Literal Markdown backticks.
+  printf '\n%s\n' 'If you deliberately stop without changes, put a short handoff in `.squad/pr-summary.md` for the worker (no secrets, private paths or raw logs). For an execution/test blocker, use `## Execution blocker` as the first line and name the check, execution context, observed failure and next step. For a human decision, use `## Human decision` as the first line and state the specific question.'
   case "$LOOP_IMPLEMENTER" in
     squad)
       cat <<'SQUAD_CAPABILITIES'
@@ -1587,33 +1599,36 @@ issue_uses_unattended_budget() {
   ' <<<"$1" >/dev/null
 }
 
-# A successful autonomous session with no diff is a terminal no-op, not a
-# retryable worker failure. Close that generated issue so it cannot occupy the
-# autonomous queue indefinitely. Other zero-commit outcomes remain visible for
-# operator review, but squad:done keeps them out of worker selection.
 finalize_no_commit_issue() {
-  post_no_change_rationale "$1"
-  # A crashed implementer (non-zero exit) is handled before this point; here it
-  # deliberately stopped, which is a question for a human, not a failure.
-  park_for_decision "$1" "The implementer stopped without changes and needs a decision"
+  local issue="$1" branch="$2" kind="${3:-issue}" heading="${PR_EXECUTIVE_SUMMARY%%$'\n'*}"
+  if [[ ! "${PR_EXECUTIVE_SUMMARY#*$'\n'}" =~ [^[:space:]] || "$PR_EXECUTIVE_SUMMARY" == "$heading" ]] || ! post_no_change_rationale "$issue"; then
+    cleanup_issue "$issue" "$branch" "Implementer stopped without an actionable handoff; inspect retained redacted implementer evidence"
+  elif [[ "$heading" == '## Execution blocker' ]]; then
+    cleanup_issue "$issue" "$branch" "Implementer reported an execution blocker; see the redacted handoff for the check and context"
+  elif [[ "$heading" == '## Human decision' && "$kind" != revision ]]; then
+    park_for_decision "$issue" "The implementer stopped without changes and needs a decision"
+  else
+    cleanup_issue "$issue" "$branch" "Implementer stopped without changes; see the redacted handoff for the reason and next step"
+  fi
 }
 
-# A deliberate stop (e.g. a missing prerequisite) is only actionable when the
-# maintainer sees why. Publish the implementer's own handoff, redacted and
-# bounded, with the same trust level as a PR description. Best effort.
+# An agent-written handoff is not gate evidence. Post only the requested
+# summary, never a fallback dump of the implementer session log.
 post_no_change_rationale() {
-  local issue_num="$1" raw redacted
-  [[ -n "$PR_EXECUTIVE_SUMMARY" ]] || return 0
-  raw=$(secure_temp_file no-change-raw) || return 0
-  redacted=$(secure_temp_file no-change-redacted) || { rm -f "$raw"; return 0; }
+  local issue_num="$1" raw redacted rc=0
+  [[ "$PR_EXECUTIVE_SUMMARY" =~ [^[:space:]] ]] || return 1
+  raw=$(secure_temp_file no-change-raw) || return 1
+  redacted=$(secure_temp_file no-change-redacted) || { rm -f "$raw"; return 1; }
   if ! printf '%s\n' "$PR_EXECUTIVE_SUMMARY" | neutralize_closing_references >"$raw" ||
      ! redact_text_file "$raw" "$redacted" 6000 ||
      ! gh issue comment "$issue_num" --repo "$REPO_SLUG" --body "ℹ️ Worker ${WORKER_ID}: the implementer stopped without changes. Its handoff (agent-written, not independently verified):
 
 $(cat "$redacted")" >/dev/null 2>&1; then
     log_error "Could not publish no-change rationale for #${issue_num}"
+    rc=1
   fi
   rm -f "$raw" "$redacted"
+  return "$rc"
 }
 
 # Long implementation and review sessions can outlive a maintainer's approval.
@@ -1980,6 +1995,7 @@ process_issue() {
     cleanup_issue "$issue_num" "$branch_name" "Remote branch already exists; explicit revision required"
     return 1
   fi
+  TASK_STAGE=verify
   if ! verify_clean_baseline; then
     cleanup_issue "$issue_num" "$branch_name" "$(baseline_block_reason)"
     return 1
@@ -2036,7 +2052,9 @@ process_issue() {
   # Build the full prompt for copilot
   local prompt implementation_context capability_instructions
   implementation_context=$(generate_implementation_context)
-  capability_instructions=$(implementer_capability_instructions)
+  capability_instructions=$(implementer_capability_instructions) || {
+    cleanup_issue "$issue_num" "$branch_name" "Exact base verification evidence missing or stale; no implementer started"; return 1;
+  }
   if ! refresh_issue_evidence; then
     cleanup_issue "$issue_num" "$branch_name" "Verified issue metadata unavailable; no implementer started"; return 1
   fi
@@ -2180,7 +2198,7 @@ Auto-committed by Squad Worker ${WORKER_ID} (copilot left changes unstaged)." ||
 
   if [[ "$commit_count" -eq 0 ]]; then
     log "No commits produced for issue #${issue_num}"
-    finalize_no_commit_issue "$issue_num" "$uses_auto_budget" "$copilot_exit"
+    finalize_no_commit_issue "$issue_num" "$branch_name"
     return 1
   fi
 
@@ -2296,6 +2314,7 @@ process_revision() {
   revision_remote_oid="$TASK_START_HEAD"
   [[ "$REVISION_UNPUBLISHED" != local ]] || revision_remote_oid=""
   # Baseline is the pinned fresh base, never the possibly failing revision.
+  TASK_STAGE=verify
   if ! git checkout --no-overwrite-ignore --detach "$TASK_BASE_SHA" || ! verify_clean_baseline ||
      ! git checkout --no-overwrite-ignore "$branch_name" || ! task_integrity; then
     cleanup_issue "$issue_num" "$branch_name" "$(baseline_block_reason); workspace retained"
@@ -2350,7 +2369,9 @@ process_revision() {
   implementation_context=$(generate_implementation_context)
   base_integration=$(revision_base_prompt)
   failed_check_context=$(collect_failed_check_context "$branch_name")
-  capability_instructions=$(implementer_capability_instructions)
+  capability_instructions=$(implementer_capability_instructions) || {
+    cleanup_issue "$issue_num" "$branch_name" "Exact base verification evidence missing or stale; no implementer started"; return 1;
+  }
   if ! refresh_issue_evidence; then
     cleanup_issue "$issue_num" "$branch_name" "Verified issue metadata unavailable; no implementer started"; return 1
   fi
@@ -2498,7 +2519,7 @@ Auto-committed by Squad Worker ${WORKER_ID}." || return 1
   revision_head=$(git rev-parse HEAD)
   if [[ "$revision_head" == "$revision_start_head" ]]; then
     log "No changes produced for revision of issue #${issue_num}"
-    cleanup_issue "$issue_num" "$branch_name" "Revision produced no changes; explicit retry required"
+    finalize_no_commit_issue "$issue_num" "$branch_name" revision
     return 1
   fi
 
@@ -2590,8 +2611,8 @@ publish_task() {
     cleanup_issue "$issue" "$branch" "$PUBLICATION_BLOCK_REASON"; return 1;
   }
   [[ -n "$FINAL_PR_BODY" ]] || return 1
-  if [[ -n "$VERIFIED_HEAD" && "$(git rev-parse HEAD)" != "$VERIFIED_HEAD" ]]; then
-    cleanup_issue "$issue" "$branch" "Verification HEAD drift before publication"; return 1
+  if ! candidate_verification_matches; then
+    cleanup_issue "$issue" "$branch" "Exact candidate verification evidence missing or stale before publication"; return 1
   fi
   if [[ "$LOOP_CRITIC" == true ]] && { [[ "$(git rev-parse HEAD)" != "$REVIEWED_HEAD" ]] ||
     [[ "$(printf '%s' "$FINAL_PR_BODY" | sha256sum | cut -d' ' -f1)" != "$REVIEW_BODY_HASH" ]]; }; then
@@ -3083,31 +3104,51 @@ resolve_verify_cmd() {
   esac
 }
 
-# Run the verify gate. Returns 0=pass, 1=fail (sets VERIFY_LOG_TAIL),
-# 2=unavailable auto-detection, 3=intentionally disabled.
+verification_disabled() {
+  [[ "${LOOP_VERIFY:-off}" == off && -z "$LOOP_PROFILE_DIR" ]]
+}
+
+baseline_verified() {
+  [[ "$BASE_VERIFIED_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_VERIFIED_SHA" == "$TASK_BASE_SHA" ]]
+}
+
+candidate_verification_matches() {
+  if [[ -z "$VERIFIED_HEAD" ]]; then verification_disabled; return; fi
+  [[ "$(git rev-parse --verify HEAD)" == "$VERIFIED_HEAD" ]]
+}
+
+# Returns 0=pass, 1=check failed, 2=no command, 3=disabled, 4=infrastructure,
+# 5=policy. Public diagnostics never include arbitrary verifier output.
 run_verify_gate() {
   VERIFIED_HEAD=""
-  VERIFY_FAILURE_KIND=""
-  agent_startup_canary || { VERIFY_FAILURE_KIND=infrastructure; return 4; }
-  local vcmd vlog verify_rc=0 before after
   VERIFY_FAILURE_KIND=infrastructure
+  VERIFY_LOG_TAIL=""
+  VERIFY_PUBLIC_NOTE="Inspect the worker's retained redacted verifier or launcher evidence"
+  agent_startup_canary || return 4
+  local vcmd vlog verify_rc=0 before after
   cd "$WORKSPACE_DIR" || return 4
   sanitize_repository_git_config || return 4
   before=$(git rev-parse --verify HEAD) || return 4
+  if [[ "${1:-candidate}" == baseline && ( ! "$TASK_BASE_SHA" =~ ^[0-9a-f]{40}$ || "$before" != "$TASK_BASE_SHA" ) ]]; then
+    VERIFY_PUBLIC_NOTE="The checkout is not the pinned base; the verifier was not run"
+    return 4
+  fi
   check_repository_evidence tracked "$before" || return 4
-  if [[ "${LOOP_VERIFY:-off}" == off && -z "$LOOP_PROFILE_DIR" ]]; then VERIFY_FAILURE_KIND=""; return 3; fi
+  if verification_disabled; then VERIFY_FAILURE_KIND=""; return 3; fi
   if [[ -n "$LOOP_PROFILE_DIR" && ( -e "$LOOP_PROFILE_DIR/review-origin.sh" || -L "$LOOP_PROFILE_DIR/review-origin.sh" ) ]]; then
     if ! publication_authorized "$CURRENT_ISSUE" squad squad:processing; then
       VERIFY_FAILURE_KIND=policy
       VERIFY_LOG_TAIL="${PUBLICATION_BLOCK_REASON:-Operator policy blocked review provenance}"
+      VERIFY_PUBLIC_NOTE="$VERIFY_LOG_TAIL"
       return 5
     fi
   fi
   vcmd=$(resolve_verify_cmd) || { VERIFY_FAILURE_KIND=infrastructure; return 4; }
-  [[ -n "$vcmd" ]] || return 2
+  [[ -n "$vcmd" ]] || { VERIFY_PUBLIC_NOTE="No verification command resolved"; return 2; }
   vlog=$(secure_temp_file "verify-${CURRENT_ISSUE:-x}") || return 4
   VERIFY_FAILURE_KIND=""
   run_agent_command "$vcmd" >"$vlog" 2>&1 || verify_rc=$?
+  VERIFY_PUBLIC_NOTE="Credential-free worker verifier exit ${verify_rc}; inspect the retained redacted check output"
   if ! grep -qx HANGAR_AGENT_STARTED "$vlog" || [[ "$verify_rc" == 124 || "$verify_rc" == 125 || "$verify_rc" == 137 ]]; then
     VERIFY_FAILURE_KIND=infrastructure
   fi
@@ -3122,8 +3163,9 @@ run_verify_gate() {
   if [[ "$before" != "$after" ]] || ! check_repository_evidence tracked "$before"; then
     printf '\nVerification changed HEAD or tracked files; evidence invalidated.\n' >>"$vlog"
     VERIFY_FAILURE_KIND=infrastructure
+    VERIFY_PUBLIC_NOTE="HEAD or tracked files changed during verification; evidence invalidated"
   fi
-  printf '\nphase=verify head=%s base=%s exit=%s\n' "$before" "$TASK_BASE_SHA" "$verify_rc" >>"$vlog"
+  printf '\nphase=%s head=%s base=%s exit=%s\n' "${1:-verify}" "$before" "$TASK_BASE_SHA" "$verify_rc" >>"$vlog"
   retain_gate_log "$vlog" verify || { rm -f "$vlog"; return 4; }
   rm -f "$vlog"
   [[ "$VERIFY_FAILURE_KIND" != infrastructure ]] || return 4
@@ -3135,11 +3177,21 @@ run_verify_gate() {
 
 verify_clean_baseline() {
   local rc=0
-  run_verify_gate || rc=$?
+  BASE_VERIFIED_SHA=""
+  run_verify_gate baseline || rc=$?
   case "$rc" in
-    0) workspace_clean || return 1; BASE_VERIFY_OK=true; return 0 ;;
-    3) BASE_VERIFY_OK=false; return 0 ;;
-    *) BASE_VERIFY_OK=false; return 1 ;;
+    0)
+      if [[ "$VERIFIED_HEAD" != "$TASK_BASE_SHA" ]] || ! workspace_clean; then
+        VERIFY_FAILURE_KIND=infrastructure
+        VERIFY_PUBLIC_NOTE="The verifier did not leave a clean, exact-base checkout"
+        VERIFIED_HEAD=""
+        return 1
+      fi
+      BASE_VERIFIED_SHA="$VERIFIED_HEAD"
+      VERIFIED_HEAD="" # Baseline evidence is never candidate evidence.
+      ;;
+    3) verification_disabled ;;
+    *) return 1 ;;
   esac
 }
 
@@ -3153,7 +3205,7 @@ run_fix_session() {
   refresh_issue_evidence || return 1
   local issue_evidence
   issue_evidence=$(issue_evidence_context) || return 1
-  capability_instructions=$(implementer_capability_instructions)
+  capability_instructions=$(implementer_capability_instructions) || return 1
   local open_findings=""
   if [[ "$(jq '[.[] | select(.status == "open")] | length' <<<"$CRITIC_FINDINGS_LEDGER")" != 0 ]]; then
     open_findings="
@@ -3253,13 +3305,13 @@ run_verify_with_corrections() {
     case "$rc" in
       0|3) return 0 ;;
       1)
-        if [[ "$BASE_VERIFY_OK" != true ]] || ! take_correction "$VERIFY_LOG_TAIL"; then
-          GATE_NOTE="Verification failed; correction budget exhausted (${CORRECTIONS_USED}/$(correction_budget)) or baseline unproven.${CORRECTION_BLOCK:+ ${CORRECTION_BLOCK}}"
+        if ! baseline_verified || ! take_correction "$VERIFY_LOG_TAIL"; then
+          GATE_NOTE="Verification failed; correction budget exhausted (${CORRECTIONS_USED}/$(correction_budget)) or baseline unproven. ${VERIFY_PUBLIC_NOTE}${CORRECTION_BLOCK:+ ${CORRECTION_BLOCK}}"
           ! correction_unrecorded || GATE_NOTE="$CORRECTION_BLOCK"
           return 1
         fi ;;
-      5) GATE_NOTE="Operator policy blocked verification; no code correction attempted. ${VERIFY_LOG_TAIL}"; return 1 ;;
-      *) GATE_NOTE="Infrastructure/verification unavailable; no code correction attempted. ${VERIFY_LOG_TAIL}"; return 1 ;;
+      5) GATE_NOTE="Operator policy blocked verification; no code correction attempted. ${VERIFY_PUBLIC_NOTE}"; return 1 ;;
+      *) GATE_NOTE="Infrastructure/verification unavailable; no code correction attempted. ${VERIFY_PUBLIC_NOTE}"; return 1 ;;
     esac
   done
 }
@@ -3320,7 +3372,11 @@ run_quality_gates() {
   while :; do
     task_integrity || { GATE_NOTE="Branch or ancestry drift"; return 1; }
     TASK_STAGE=verify
+    if ! verification_disabled && ! baseline_verified; then
+      GATE_NOTE="Exact base verification evidence missing or stale; review blocked"; return 1
+    fi
     run_verify_with_corrections || return 1
+    candidate_verification_matches || { GATE_NOTE="Exact candidate verification evidence missing or stale; review blocked"; return 1; }
     if [[ "$TASK_SPEC" == true ]] && ! spec_paths_ok "$CURRENT_ISSUE"; then
       GATE_NOTE="Spec scope: ${SPEC_GUARD_PATH:-a changed path} is outside $(spec_dir "$CURRENT_ISSUE")/; spec tasks may only change the spec directory"
       return 1

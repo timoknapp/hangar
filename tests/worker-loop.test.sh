@@ -147,7 +147,7 @@ TASK_BRANCH=feature
 TASK_START_HEAD="$TASK_BASE_SHA"
 issue_title="Synthetic feature"
 issue_body="Implement the explicit request."
-BASE_VERIFY_OK=true
+BASE_VERIFIED_SHA="$TASK_BASE_SHA"
 
 # Local tests do not have the image's squad-agent account. Preserve path
 # confinement while replacing only the user switch.
@@ -274,8 +274,8 @@ pass "terminal autonomous issues do not consume open-issue capacity"
 
 GH_TEST_MODE=lifecycle
 : > "$GH_CALLS_FILE"
-PR_EXECUTIVE_SUMMARY=$'## Problem\nBlocked: prerequisite missing. Fixes #7 token ghp_abcdefghijklmnop'
-finalize_no_commit_issue 43 true 0
+PR_EXECUTIVE_SUMMARY=$'## Human decision\nBlocked: prerequisite missing. Fixes #7 token ghp_abcdefghijklmnop'
+finalize_no_commit_issue 43 feature
 PR_EXECUTIVE_SUMMARY=""
 assert_contains "$(cat "$GH_CALLS_FILE")" "Blocked: prerequisite missing" "no-change rationale published"
 assert_contains "$(cat "$GH_CALLS_FILE")" "Fixes issue #7" "rationale cannot close other issues"
@@ -511,14 +511,17 @@ CRITIC_MODE="approve"
 run_verify_gate() {
   VERIFY_CALLS=$((VERIFY_CALLS + 1))
   case "$VERIFY_MODE" in
-    pass) return 0 ;;
-    fail) VERIFY_LOG_TAIL="forced verify failure"; return 1 ;;
+    pass) VERIFIED_HEAD=$(git rev-parse HEAD); return 0 ;;
+    missing) VERIFIED_HEAD=""; return 0 ;;
+    stale) VERIFIED_HEAD="$TASK_BASE_SHA"; return 0 ;;
+    fail) VERIFIED_HEAD=""; VERIFY_LOG_TAIL="forced verify failure"; return 1 ;;
     first-pass-then-fail)
-      [[ "$VERIFY_CALLS" -eq 1 ]] && return 0
+      if [[ "$VERIFY_CALLS" -eq 1 ]]; then VERIFIED_HEAD=$(git rev-parse HEAD); return 0; fi
+      VERIFIED_HEAD=""
       VERIFY_LOG_TAIL="forced post-critic verify failure"
       return 1
       ;;
-    off) return 3 ;;
+    off) VERIFIED_HEAD=""; return 3 ;;
     unavailable) return 2 ;;
     *) return 1 ;;
   esac
@@ -552,6 +555,16 @@ run_fix_session() {
 LOOP_VERIFY=literal
 LOOP_CRITIC=true
 LOOP_MAX_RETRIES=2
+BASE_VERIFIED_SHA="$TASK_BASE_SHA"
+for VERIFY_MODE in missing stale; do
+  VERIFY_CALLS=0 CRITIC_CALLS=0 FIX_CALLS=0
+  run_and_capture_rc gate_rc run_quality_gates
+  assert_eq "1" "$gate_rc" "${VERIFY_MODE} candidate proof blocks"
+  assert_eq "1" "$VERIFY_CALLS" "candidate was independently checked"
+  assert_eq "0" "$CRITIC_CALLS" "${VERIFY_MODE} candidate proof never reaches review"
+  assert_eq "0" "$FIX_CALLS" "${VERIFY_MODE} candidate proof does not start corrections"
+done
+pass 'missing or stale candidate proof stops before review'
 VERIFY_MODE=fail
 CRITIC_MODE=approve
 VERIFY_CALLS=0

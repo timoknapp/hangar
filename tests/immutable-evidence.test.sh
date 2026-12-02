@@ -107,7 +107,7 @@ blocked_verify() {
   local rc=0
   run_verify_gate || rc=$?
   [[ "$rc" == 4 && "$VERIFY_FAILURE_KIND" == infrastructure && -z "$VERIFIED_HEAD" ]] || fail "not infrastructure rc=$rc"
-  BASE_VERIFY_OK=true
+  BASE_VERIFIED_SHA="$TASK_BASE_SHA"
   run_fix_session() { fail 'metadata/content failure reran model'; }
   reject run_verify_with_corrections
 }

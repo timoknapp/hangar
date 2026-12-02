@@ -384,6 +384,7 @@ echo 'PASS: native-filter preflight passes escaped input, refuses residual maske
   echo 'PASS: fixed prior BLOCK closes with evidence while a new late-diff regression blocks'
 
   # Correction session: cumulative open findings as fenced untrusted data.
+  LOOP_VERIFY=fixture BASE_VERIFIED_SHA="$TASK_BASE_SHA"
   # shellcheck disable=SC2329 # Invoked indirectly by the sourced worker under test.
   refresh_issue_evidence() { CURRENT_ISSUE_EVIDENCE=fixture; }
   # shellcheck disable=SC2329 # Invoked indirectly by the sourced worker under test.
@@ -413,9 +414,13 @@ echo 'PASS: native-filter preflight passes escaped input, refuses residual maske
   echo 'PASS: embedded shell/policy text stays fenced untrusted data; oversized correction context blocks before the model'
 
   # Real gate loop: verify failure + regression until the budget ends.
-  BASE_VERIFY_OK=true issue_title=Fixture issue_body='Fix authorization.'
+  issue_title=Fixture issue_body='Fix authorization.'
   # shellcheck disable=SC2329 # Invoked indirectly by the sourced worker under test.
-  run_verify_gate() { VERIFY_N=$((VERIFY_N + 1)); if [[ " $VERIFY_FAILS " == *" $VERIFY_N "* ]]; then VERIFY_LOG_TAIL="forced verify failure $VERIFY_N"; return 1; fi; }
+  run_verify_gate() {
+    VERIFY_N=$((VERIFY_N + 1)) VERIFIED_HEAD=""
+    if [[ " $VERIFY_FAILS " == *" $VERIFY_N "* ]]; then VERIFY_LOG_TAIL="forced verify failure $VERIFY_N"; return 1; fi
+    VERIFIED_HEAD=$(git rev-parse HEAD)
+  }
   gate_case() {
     CURRENT_MANUAL_INTAKE=$1 VERIFY_FAILS=$2; shift 2
     CRITIC_SCRIPT=("$@"); CRITIC_N=0 FIX_N=0 VERIFY_N=0 CORRECTIONS_USED=0 CORRECTION_BLOCK=''
@@ -496,6 +501,7 @@ echo 'PASS: fresh critic retry is bounded, never re-rolls REQUEST_CHANGES or ove
 # Existing lifecycle must not try to repair code for missing transport evidence.
 # shellcheck disable=SC2329 # Invoked indirectly by the sourced worker under test.
 run_verify_with_corrections() { return 0; }
+LOOP_VERIFY=off VERIFIED_HEAD=""
 CRITIC_REACHED=false
 # shellcheck disable=SC2329 # Invoked indirectly by the sourced worker under test.
 run_critic() { CRITIC_REACHED=true; CRITIC_FAILURE_KIND=incomplete; CRITIC_FEEDBACK='incomplete delivery'; return 1; }

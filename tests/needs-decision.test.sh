@@ -2,7 +2,7 @@
 # Block 4a: a deliberate implementer stop waits on squad:needs-decision (not
 # squad:failed), frees the queue for dispatchers, and only an answer from the
 # issue author or an approver re-queues it. GitHub is a fixture.
-# shellcheck disable=SC2016,SC2034,SC2317
+# shellcheck disable=SC2016,SC2030,SC2031,SC2034,SC2317
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TMP=$(mktemp -d); trap 'rm -rf "$TMP"' EXIT
@@ -14,6 +14,7 @@ ok() { echo "PASS: $*"; }
 mkdir -p "$WORKSPACE_DIR"
 CALLS="$TMP/calls"; : >"$CALLS"
 LOOP_MANUAL_ISSUE_CREATORS='["Approver"]'
+LOOP_REQUIRED_LABELS='["implementation-approved"]'
 LABELS='["squad","implementation-approved","squad:processing"]'
 COMMENTS='[]'
 EDIT_FAILS=false COMMENTS_FAIL=false
@@ -44,8 +45,8 @@ has() { jq -e --arg v "$1" 'index($v) != null' <<<"$LABELS" >/dev/null; }
 
 # --- a deliberate stop parks the issue for a decision ---
 CURRENT_ISSUE=7 CURRENT_CLAIM_REF=refs/heads/squad-claims/issue-7 TASK_KIND=issue TASK_STAGE=implement TASK_STARTED_AT=$(date +%s) TASK_CREDITS=40
-PR_EXECUTIVE_SUMMARY=$'## Problem\nBlocked: which export format should win, CSV or JSON?'
-finalize_no_commit_issue 7 false 0
+PR_EXECUTIVE_SUMMARY=$'## Human decision\nBlocked: which export format should win, CSV or JSON?'
+finalize_no_commit_issue 7 topic
 has squad:needs-decision || fail 'not waiting on needs-decision'
 if has squad:failed || has squad || has squad:processing; then fail "wrong labels: $LABELS"; fi
 has implementation-approved || fail 'approval label touched'
@@ -56,6 +57,32 @@ jq -e 'map(.body) | any(contains("CSV or JSON")) and any(contains("<!-- hangar-n
 [[ -z "$(select_next_unclaimed_issue "[{\"number\":7,\"labels\":$(jq -c 'map({name:.}) + [{name:"squad"}]' <<<"$LABELS")}]")" ]] ||
   fail 'needs-decision issue still selectable'
 ok 'a deliberate stop waits on squad:needs-decision with rationale and receipt, frees squad, keeps approval'
+
+# Execution diagnoses must not enter the decision or retry lanes.
+(
+  LABELS='["squad","implementation-approved","squad:processing"]' COMMENTS='[]'
+  CURRENT_ISSUE=7 CURRENT_CLAIM_REF=refs/heads/squad-claims/issue-7
+  export GH_TOKEN=synthetic-stop-redaction
+  PR_EXECUTIVE_SUMMARY=$'## Execution blocker\nProcess fixture in the implementer sandbox: denied. Inspect before retrying. synthetic-stop-redaction'
+  finalize_no_commit_issue 7 topic
+  has squad:failed || fail 'execution stop not terminal'
+  has implementation-approved || fail 'execution stop changed approval'
+  jq -e 'map(.body) | any(contains("Process fixture in the implementer sandbox")) and any(contains("[REDACTED]")) and
+    all(contains("synthetic-stop-redaction") or contains("hangar-needs-decision") or contains("hangar-auto-retry") | not)' <<<"$COMMENTS" >/dev/null ||
+    fail 'execution diagnostic leaked or scheduled a retry/decision'
+  ! has squad:needs-decision || fail 'execution stop asked for product decision'
+)
+for PR_EXECUTIVE_SUMMARY in '' $'## Human decision\n  ' $'## Problem\nUnclassified reason'; do
+  (
+    LABELS='["squad","implementation-approved","squad:processing"]' COMMENTS='[]'
+    CURRENT_ISSUE=7 CURRENT_CLAIM_REF=refs/heads/squad-claims/issue-7
+    finalize_no_commit_issue 7 topic
+    has squad:failed || fail 'empty, heading-only, or unclassified stop was not terminal'
+    jq -e 'map(.body) | all(contains("hangar-needs-decision") or contains("hangar-auto-retry") | not)' <<<"$COMMENTS" >/dev/null ||
+      fail 'empty or unclassified stop posted a retry/decision marker'
+  )
+done
+ok 'execution and missing/unclassified handoffs do not trigger retries or decisions; diagnostics are redacted'
 
 # --- only an authorized human answer re-queues ---
 say someone-else User 'I think CSV.'
