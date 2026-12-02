@@ -27,9 +27,11 @@ refresh_review_origin() {
 }
 
 baseline_block_reason() {
+  local reason
   case "${VERIFY_FAILURE_KIND:-}" in
-    policy) printf '%s\n' 'Operator policy blocked baseline verification; no implementation attempted' ;;
-    code) printf '%s\n' 'Baseline checks failed; no implementation attempted' ;;
-    *) printf '%s\n' 'Baseline verification or launcher failed; no implementation attempted' ;;
+    policy) reason='Operator policy blocked baseline verification' ;;
+    code) reason='Baseline checks failed in the credential-free worker verifier' ;;
+    *) reason='Baseline verification or launcher failed' ;;
   esac
+  printf '%s; no implementation attempted%s\n' "$reason" "${VERIFY_PUBLIC_NOTE:+. ${VERIFY_PUBLIC_NOTE}}"
 }

@@ -755,6 +755,20 @@ The fixed interface is:
   Helpers inside the profile execute as coding code too, never as publisher.
   Exit 78 means policy/evidence blocked; any applicable UI check must fail closed when real reviewer evidence is absent.
 
+#### Worker-owned baseline handoff
+
+The worker runs the configured verifier on the unchanged pinned base before implementation.
+Only a successful check of that exact commit with a clean checkout produces the attempt-local baseline evidence supplied in the implementer prompt.
+The worker reruns the verifier on the exact candidate before review and requires that candidate evidence before publication.
+A baseline pass is not a candidate pass; disabling verification is not a baseline pass either.
+Align `implementer.md` with the handoff: do not require a separate pre-edit run of checks already covered by the worker verifier in the implementer's tool sandbox.
+Targeted development checks and other requirements remain in effect.
+
+For a deliberate no-change stop, write a short `.squad/pr-summary.md` starting with `## Execution blocker` (check, context, failure, and next step) or `## Human decision` (a specific question).
+Do not include secrets, raw logs, or internal infrastructure details.
+The worker posts the redacted handoff when available; execution stops and missing handoffs do not trigger a retry or ask for an unspecified product decision.
+Detailed verifier output stays in retained redacted worker evidence, not in the issue comment.
+
 ### Operator-verified scheduled review origins
 
 An instance may install a read-only, root-owned `review-origin.sh` beside its existing verifier.
