@@ -3125,11 +3125,11 @@ run_verify_gate() {
   VERIFY_LOG_TAIL=""
   VERIFY_PUBLIC_NOTE="Inspect the worker's retained redacted verifier or launcher evidence"
   agent_startup_canary || return 4
-  local vcmd vlog verify_rc=0 before after
+  local phase="${1:-candidate}" vcmd vlog verify_rc=0 before after
   cd "$WORKSPACE_DIR" || return 4
   sanitize_repository_git_config || return 4
   before=$(git rev-parse --verify HEAD) || return 4
-  if [[ "${1:-candidate}" == baseline && ( ! "$TASK_BASE_SHA" =~ ^[0-9a-f]{40}$ || "$before" != "$TASK_BASE_SHA" ) ]]; then
+  if [[ ( "$phase" == baseline || "$phase" == profile-contract ) && ( ! "$TASK_BASE_SHA" =~ ^[0-9a-f]{40}$ || "$before" != "$TASK_BASE_SHA" ) ]]; then
     VERIFY_PUBLIC_NOTE="The checkout is not the pinned base; the verifier was not run"
     return 4
   fi
@@ -3143,12 +3143,25 @@ run_verify_gate() {
       return 5
     fi
   fi
-  vcmd=$(resolve_verify_cmd) || { VERIFY_FAILURE_KIND=infrastructure; return 4; }
+  if [[ "$phase" == profile-contract ]]; then
+    if [[ ! "$CURRENT_ISSUE" =~ ^[1-9][0-9]*$ ]] || ! read_profile_file verify-contract.sh >/dev/null; then
+      VERIFY_FAILURE_KIND=policy
+      VERIFY_PUBLIC_NOTE="Profile contract preflight rejected invalid configuration; operator must check the profile before retry"
+      return 5
+    fi
+    printf -v vcmd 'bash %q %q %q' "$LOOP_PROFILE_DIR/verify-contract.sh" "$TASK_BASE_SHA" "$CURRENT_ISSUE"
+  else
+    vcmd=$(resolve_verify_cmd) || return 4
+  fi
   [[ -n "$vcmd" ]] || { VERIFY_PUBLIC_NOTE="No verification command resolved"; return 2; }
   vlog=$(secure_temp_file "verify-${CURRENT_ISSUE:-x}") || return 4
   VERIFY_FAILURE_KIND=""
   run_agent_command "$vcmd" >"$vlog" 2>&1 || verify_rc=$?
-  VERIFY_PUBLIC_NOTE="Credential-free worker verifier exit ${verify_rc}; inspect the retained redacted check output"
+  if [[ "$phase" == profile-contract ]]; then
+    VERIFY_PUBLIC_NOTE="Profile contract preflight exit ${verify_rc}; inspect retained redacted operator evidence"
+  else
+    VERIFY_PUBLIC_NOTE="Credential-free worker verifier exit ${verify_rc}; inspect the retained redacted check output"
+  fi
   if ! grep -qx HANGAR_AGENT_STARTED "$vlog" || [[ "$verify_rc" == 124 || "$verify_rc" == 125 || "$verify_rc" == 137 ]]; then
     VERIFY_FAILURE_KIND=infrastructure
   fi
@@ -3171,6 +3184,7 @@ run_verify_gate() {
   [[ "$VERIFY_FAILURE_KIND" != infrastructure ]] || return 4
   if (( verify_rc == 0 )); then VERIFIED_HEAD="$before"; return 0; fi
   if (( verify_rc == 78 )); then VERIFY_FAILURE_KIND=policy; return 5; fi
+  if [[ "$phase" == profile-contract ]]; then VERIFY_FAILURE_KIND=infrastructure; return 4; fi
   VERIFY_FAILURE_KIND=code
   return 1
 }
@@ -3178,6 +3192,15 @@ run_verify_gate() {
 verify_clean_baseline() {
   local rc=0
   BASE_VERIFIED_SHA=""
+  if [[ -n "$LOOP_PROFILE_DIR" && ( -e "$LOOP_PROFILE_DIR/verify-contract.sh" || -L "$LOOP_PROFILE_DIR/verify-contract.sh" ) ]]; then
+    run_verify_gate profile-contract || return 1
+    VERIFIED_HEAD="" # The profile preflight alone is not verification evidence.
+    if ! workspace_clean; then
+      VERIFY_FAILURE_KIND=infrastructure
+      VERIFY_PUBLIC_NOTE="Profile contract preflight did not leave a clean checkout"
+      return 1
+    fi
+  fi
   run_verify_gate baseline || rc=$?
   case "$rc" in
     0)

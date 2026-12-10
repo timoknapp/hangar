@@ -299,6 +299,54 @@ ok 'infra, policy, timeout and head mutation never become code failures'
   [[ "$(implementer_capability_instructions)" == *'no baseline pass is claimed'* ]] || fail 'disabled verifier claimed a pass'
 )
 ok 'configured verifier evidence is attempt-local, exact-base, and never candidate evidence'
+(
+  command git checkout -q --detach "$BASE"
+  LOOP_PROFILE_DIR="$TMP/contract profile"
+  mkdir "$LOOP_PROFILE_DIR"
+  export EXPECTED_BASE="$BASE" CONTRACT_TRACE="$TMP/contract-trace" CONTRACT_MODE=pass
+  TASK_BASE_SHA="$BASE" CURRENT_ISSUE=17 CURRENT_MANUAL_INTAKE=false MODE=pass
+  # The profile path/ownership boundary is exercised by profile-access.test.sh.
+  # shellcheck disable=SC2329 # Invoked indirectly by the sourced worker under test.
+  read_profile_file() { [[ ! -L "$LOOP_PROFILE_DIR/$1" ]] && cat "$LOOP_PROFILE_DIR/$1"; }
+  cat >"$LOOP_PROFILE_DIR/verify.sh" <<'VERIFY'
+echo verify >>"$CONTRACT_TRACE"
+VERIFY
+  verify_clean_baseline || fail 'old profile baseline behavior changed'
+  [[ "$(cat "$CONTRACT_TRACE")" == verify ]] || fail 'missing optional preflight did not fall back'
+  cat >"$LOOP_PROFILE_DIR/verify-contract.sh" <<'CONTRACT'
+set -eu
+[[ "$#" == 2 && "$1" == "$EXPECTED_BASE" && "$2" == 17 ]]
+echo contract >>"$CONTRACT_TRACE"
+case "$CONTRACT_MODE" in
+  block) echo 'fixture-only private preflight detail'; exit 78 ;;
+  error) exit 2 ;;
+  mutate) printf 'noise\n' >>app.txt ;;
+esac
+CONTRACT
+  : >"$CONTRACT_TRACE"
+  verify_clean_baseline || fail 'compatible profile preflight rejected'
+  [[ "$(cat "$CONTRACT_TRACE")" == $'contract\nverify' && "$BASE_VERIFIED_SHA" == "$BASE" && -z "$VERIFIED_HEAD" ]] || fail 'preflight replaced normal verification'
+  : >"$CONTRACT_TRACE"
+  run_verify_gate || fail 'candidate verification changed'
+  [[ "$(cat "$CONTRACT_TRACE")" == verify ]] || fail 'profile hook ran on candidate'
+  CONTRACT_MODE=block; : >"$CONTRACT_TRACE"
+  reject verify_clean_baseline
+  reason=$(baseline_block_reason)
+  [[ "$(cat "$CONTRACT_TRACE")" == contract && -z "$BASE_VERIFIED_SHA" && -z "$VERIFIED_HEAD" ]] || fail 'blocked hook continued into verifier'
+  [[ "$(receipt_class "$reason")" == policy && "$reason" == *'Profile contract preflight exit 78'* && "$reason" != *'fixture-only'* ]] || fail 'unsafe or incorrect public policy diagnosis'
+  [[ "$VERIFY_LOG_TAIL" == *'fixture-only private preflight detail'* ]] || fail 'missing retained diagnostics'
+  reject retryable_failure "$reason"
+  CONTRACT_MODE=error; reject verify_clean_baseline
+  [[ "$VERIFY_FAILURE_KIND" == infrastructure ]] || fail 'profile execution error reported as product failure'
+  CONTRACT_MODE=mutate; reject verify_clean_baseline
+  [[ "$VERIFY_FAILURE_KIND" == infrastructure && -z "$BASE_VERIFIED_SHA" ]] || fail 'preflight changed tracked files'
+  command git restore -- app.txt
+  mv "$LOOP_PROFILE_DIR/verify-contract.sh" "$TMP/contract-target"
+  ln -s "$TMP/contract-target" "$LOOP_PROFILE_DIR/verify-contract.sh"
+  : >"$CONTRACT_TRACE"; reject verify_clean_baseline
+  [[ ! -s "$CONTRACT_TRACE" && "$VERIFY_FAILURE_KIND" == policy ]] || fail 'invalid hook ran or fell back'
+)
+ok 'trusted optional profile contract checks fail closed before implementation, without replacing either verification'
 # Source-owned redaction writes private files only; use obviously synthetic marker.
 export GH_TOKEN=synthetic-secret-for-redaction
 printf '%s\n' "$GH_TOKEN" > "$TMP/raw-log"

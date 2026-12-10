@@ -754,6 +754,16 @@ The fixed interface is:
   The third argument is publisher-owned admission context; manual authority is rechecked before the call. Old profiles may ignore it; missing context must default to unattended. It does not override restrictive scope or quality checks. `admissionClass` in publisher-verified issue evidence carries the same class.
   Helpers inside the profile execute as coding code too, never as publisher.
   Exit 78 means policy/evidence blocked; any applicable UI check must fail closed when real reviewer evidence is absent.
+- `verify-contract.sh` (optional): invoked as `bash <profile>/verify-contract.sh <pinned-base-sha> <issue-number>` before baseline verification and before the implementer, on fresh attempts and revisions.
+  It uses the same credential-free launcher and profile file validation as `verify.sh`.
+  Both arguments come from worker-owned attempt state; neither grants authority.
+  It must leave the checkout unchanged and does not replace baseline or candidate verification.
+  Without it, verifier behavior is unchanged.
+  Use it for cheap checks against incompatibility between repository rules at the pinned base and the installed profile, not to run an implementer or modify policy.
+  For example, check that a synthetic draft with the matching issue passes and that a draft with a missing or mismatched issue still fails, using the same policy functions as `verify.sh`.
+  Stage and run these checks before rolling out profile changes as well.
+  Return 78 for a confirmed contract mismatch: the worker records a policy stop, retains redacted diagnostics, and does not automatically retry or ask for a code correction.
+  Repair the profile through the normal operator path before requeuing.
 
 #### Worker-owned baseline handoff
 
