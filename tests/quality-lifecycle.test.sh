@@ -306,6 +306,7 @@ ok 'configured verifier evidence is attempt-local, exact-base, and never candida
   export EXPECTED_BASE="$BASE" CONTRACT_TRACE="$TMP/contract-trace" CONTRACT_MODE=pass
   TASK_BASE_SHA="$BASE" CURRENT_ISSUE=17 CURRENT_MANUAL_INTAKE=false MODE=pass
   # The profile path/ownership boundary is exercised by profile-access.test.sh.
+  # shellcheck disable=SC2329 # Invoked indirectly by the sourced worker under test.
   read_profile_file() { [[ ! -L "$LOOP_PROFILE_DIR/$1" ]] && cat "$LOOP_PROFILE_DIR/$1"; }
   cat >"$LOOP_PROFILE_DIR/verify.sh" <<'VERIFY'
 echo verify >>"$CONTRACT_TRACE"
