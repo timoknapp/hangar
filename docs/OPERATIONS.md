@@ -453,7 +453,12 @@ Before every claim a worker checks its own health and claims nothing while unhea
 - clean workspace, safe Git metadata, repairable shared directory modes and a working `git fetch` of the default branch,
 - the installed Copilot CLI equals the version pinned at image build (`/etc/hangar-copilot-cli-version`, from the `COPILOT_CLI_VERSION` build argument; images without the file skip this check), unless `AUTO_UPDATE_CLI=true`,
 - implementer and critic models answer a minimal read-only probe (cached for `LOOP_MODEL_PROBE_TTL` seconds, default 3600),
-- Playwright browsers match every `node_modules/playwright-core` version in tracked `package-lock.json` files at the fetched base; a missing version is installed once as the coding user (`npm exec playwright-core install chromium`, no credentials) and remembered in the browser cache; a failed install blocks claiming.
+- Playwright browsers match every `node_modules/playwright-core` version in tracked `package-lock.json` files at the fetched base; a missing version is installed once as the coding user (`npm exec playwright-core install chromium`, no credentials) and remembered in the browser cache.
+  Before each claim, even on cache hits, the coding user must capture a nonempty Chromium screenshot of `about:blank` using the matching offline CLI.
+  A failed install or screenshot blocks claiming, not the issue.
+  The worker Dockerfile installs Linux dependencies and validates a warm browser without network access during the screenshot step.
+  To prewarm a specific lockfile version, build with `--build-arg PLAYWRIGHT_VERSION=X.Y.Z`.
+  For an existing image, run `docker run --rm --network none --user squad-agent --entrypoint /usr/local/bin/hangar-check-chromium IMAGE X.Y.Z` before rollout.
 
 An unhealthy worker logs each distinct reason once and leaves the issue untouched for other workers.
 

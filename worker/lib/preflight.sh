@@ -60,12 +60,20 @@ preflight_browsers() {
   local saved_deadline="$TASK_DEADLINE"
   for version in $(printf '%s\n' "${versions[@]}" | sort -u); do
     marker="${AGENT_HOME}/.cache/ms-playwright/.hangar-playwright-${version}"
-    sudo -n -u "$AGENT_USER" /usr/bin/env -i HOME="$AGENT_HOME" PATH="$AGENT_PATH" /usr/bin/test -f "$marker" && continue
-    log "Installing Playwright ${version} browsers for the repository lockfile"
-    TASK_DEADLINE=$(( $(date +%s) + 900 ))
-    if ! run_agent_command "npm exec --yes --package=playwright-core@${version} -- playwright-core install chromium && touch '${marker}'" >/dev/null 2>&1; then
+    if ! sudo -n -u "$AGENT_USER" /usr/bin/env -i HOME="$AGENT_HOME" PATH="$AGENT_PATH" /usr/bin/test -f "$marker"; then
+      log "Installing Playwright ${version} browsers for the repository lockfile"
+      TASK_DEADLINE=$(( $(date +%s) + 900 ))
+      if ! run_agent_command "cd ~ && npm exec --yes --package=playwright-core@${version} -- playwright-core install chromium && touch '${marker}'" >/dev/null 2>&1; then
+        TASK_DEADLINE="$saved_deadline"
+        PREFLIGHT_REASON="Playwright ${version} browsers could not be installed"
+        return 1
+      fi
+    fi
+    # A download marker does not prove that the dynamic loader can start Chromium.
+    TASK_DEADLINE=$(( $(date +%s) + 60 ))
+    if ! run_agent_command "/usr/local/bin/hangar-check-chromium ${version}" >/dev/null 2>&1; then
       TASK_DEADLINE="$saved_deadline"
-      PREFLIGHT_REASON="Playwright ${version} browsers could not be installed"
+      PREFLIGHT_REASON="Playwright ${version} Chromium screenshot failed; check browser cache and system libraries"
       return 1
     fi
     TASK_DEADLINE="$saved_deadline"
