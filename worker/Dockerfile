@@ -91,6 +91,19 @@ RUN groupadd --system squad \
   && chmod 440 /etc/sudoers.d/copilot \
   && chmod 700 /home/copilot /home/squad-agent
 
+# Chromium runtime: build-time pin for native libraries and a warm browser.
+# Other lockfile versions are installed unprivileged before claiming work.
+ARG PLAYWRIGHT_VERSION=1.65.2
+RUN npm exec --yes --package="playwright-core@${PLAYWRIGHT_VERSION}" -- playwright-core install-deps chromium \
+  && rm -rf /var/lib/apt/lists/*
+COPY --chmod=755 check-chromium.sh /usr/local/bin/hangar-check-chromium
+USER squad-agent
+RUN cd "$HOME" \
+  && npm exec --yes --package="playwright-core@${PLAYWRIGHT_VERSION}" -- playwright-core install chromium \
+  && touch "$HOME/.cache/ms-playwright/.hangar-playwright-${PLAYWRIGHT_VERSION}"
+RUN --network=none /usr/local/bin/hangar-check-chromium "${PLAYWRIGHT_VERSION}"
+USER root
+
 # SSH server setup
 RUN mkdir -p /run/sshd \
   && sed -i 's/#PasswordAuthentication yes/PasswordAuthentication no/' /etc/ssh/sshd_config \

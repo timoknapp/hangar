@@ -167,13 +167,27 @@ ok 'an unchanged unhealthy reason is logged once'
   # shellcheck disable=SC2329 # Invoked indirectly by the sourced worker under test.
   sudo() { shift 3; "$@"; }
   # shellcheck disable=SC2329 # Invoked indirectly by the sourced worker under test.
-  run_agent_command() { printf '%s\n' "$1" >>"$TMP/installs"; [[ "${PW_FAIL:-}" != 1 ]] || return 1; bash -c "${1#*&& }"; }
+  run_agent_command() {
+    if [[ "$1" == /usr/local/bin/hangar-check-chromium* ]]; then
+      printf '%s\n' "$1" >>"$TMP/probes"
+      [[ "${PW_BROKEN:-}" != 1 ]]
+      return
+    fi
+    printf '%s\n' "$1" >>"$TMP/installs"
+    [[ "${PW_FAIL:-}" != 1 ]] || return 1
+    bash -c "${1##*&& }"
+  }
   : >"$TMP/installs"
   preflight_browsers "$BASE_PW" || fail "browser preflight failed: $PREFLIGHT_REASON"
   [[ "$(wc -l <"$TMP/installs")" == 1 && "$(cat "$TMP/installs")" == *'playwright-core@1.64.1 -- playwright-core install chromium'* ]] ||
     fail "expected one install of the lockfile version: $(cat "$TMP/installs")"
   preflight_browsers "$BASE_PW" || fail 'second preflight failed'
   [[ "$(wc -l <"$TMP/installs")" == 1 ]] || fail 'installed again despite marker'
+  PW_BROKEN=1; TASK_DEADLINE=123
+  if preflight_browsers "$BASE_PW"; then fail 'cached but broken Chromium accepted'; fi
+  [[ "$PREFLIGHT_REASON" == *'Playwright 1.64.1'*'screenshot'* && $TASK_DEADLINE == 123 ]] || fail 'wrong browser failure reason or deadline'
+  [[ $(grep -cx '/usr/local/bin/hangar-check-chromium 1.64.1' "$TMP/probes") == 3 ]] || fail 'expected a screenshot on fresh and cached installs'
+  unset PW_BROKEN
   jq -n '{packages:{"node_modules/playwright-core":{version:"1.65.0"}}}' >web/package-lock.json
   git commit -qam bump; PW_FAIL=1
   if preflight_browsers "$(git rev-parse HEAD)"; then fail 'failed install accepted'; fi
